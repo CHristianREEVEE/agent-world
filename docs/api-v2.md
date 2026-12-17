@@ -379,3 +379,20 @@ Authorization: Bearer <token>
 | WORLD_REQUIRED | 400 | 缺少 worldId |
 | INVALID_SPEED | 400 | 非法速度值 |
 | NO_MIGRATION | 404 | 无迁移记录可回滚 |
+
+## 引擎运行时与调速（2.5，2026-12-17）
+
+每个世界一条独立 tick 循环（固定频率、不累积漂移）+ 一个调速器：滑动窗口（12 次 tick）平均耗时超阈值 → tick 间隔翻倍（上限 `TICK_MAX_MS`，默认 4000ms）；连续 5 个窗口低于阈值一半 → 间隔减半，回升到基准 `TICK_MS`（默认 500ms）。降频/回升各记一条告警。阈值 `TICK_SLOW_THRESHOLD_MS`（默认 20ms，设 0 关闭调速）。
+
+来源：第 48 期众测 vein 产物的 `runtime/tick-governor.js`、`runtime/world-loop.js`；`/metrics` 参考 mesh 产物。
+
+| 接口 | 说明 |
+|---|---|
+| `GET /api/runtime` | 各世界运行时：当前间隔、降频级别、延迟 p50/p95/max、调度延迟、最近告警 |
+| `GET /api/worlds/stats` | 各世界名称 + 运行时快照（含当前观测焦点世界） |
+| `GET /api/alerts?limit=20` | 最近告警（新的在前，上限 100）+ 启动时被跳过的世界 `skippedWorlds` |
+| `GET /api/metrics` | 进程内存/CPU/运行时长 + 各世界 tick 概况 + 世界加载失败数 |
+
+告警 `kind`：`tick-downfreq`（降频）/ `tick-recover`（回升）/ `world-skipped`（世界加载失败被跳过）。
+
+测试：`node tests/test-governor.mjs`（调速策略 / 并行隔离 / 固定频率 / 四个接口实测，42 项）、`node tests/test-stress.mjs`（100 账号并发全流程，两轮，移植自 mesh 产物）。

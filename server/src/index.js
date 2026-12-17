@@ -12,6 +12,7 @@ import { AgentRunner } from './agent/runner.js';
 import { buildApi } from './api.js';
 import { mountMcp } from './mcp/http.js';
 import { AccountManager } from './accounts.js';
+import { WorldLoop } from './runtime/world-loop.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '../..');
@@ -31,6 +32,16 @@ export function createApp({
     : [];
 
   const failedWorlds = [];
+  // 引擎运行时：各世界的 tick 循环 + 告警记录（供 /api/runtime、/api/alerts、/api/worlds/stats、/api/metrics 查询）
+  const loops = new Map();
+  const engineAlerts = [];
+  const runtime = { loops, alerts: engineAlerts, failedWorlds, recordAlert: null };
+  const recordAlert = (alert) => {
+    engineAlerts.push(alert);
+    if (engineAlerts.length > 200) engineAlerts.shift();
+    console.warn(`[tick] ⚠ ${alert.message || JSON.stringify(alert)}`);
+  };
+  runtime.recordAlert = recordAlert;
   for (const dir of worldDirs) {
     try {
       const wf = path.join(worldsRoot, dir, 'world.json');
@@ -105,7 +116,7 @@ export function createApp({
     return { ok: true, worldId, ...game.publicState() };
   }
 
-  const apiRouter = buildApi({ getActive, availableWorlds, switchWorld, registry });
+  const apiRouter = buildApi({ getActive, availableWorlds, switchWorld, registry, runtime });
   app.use('/api', apiRouter);
 
   // MCP：外部 Agent 接入
@@ -114,7 +125,12 @@ export function createApp({
 
   app.use(express.static(webDir));
 
-  return { app, registry, worlds, getActive, switchWorld, accounts };
+  // 启动时被跳过的世界 → 告警（/api/alerts 可查）
+  for (const f of failedWorlds) {
+    recordAlert({ kind: 'world-skipped', worldId: f.id, at: Date.now(), reason: f.error,
+      message: `世界「${f.id}」加载失败，已跳过：${f.error}` });
+  }
+  return { app, registry, worlds, getActive, switchWorld, accounts, runtime };
 }
 
 // ---------- 启动（含 WS + 心跳） ----------
@@ -123,7 +139,7 @@ export function startServer(opts = {}) {
   const TICK_MS = Number(process.env.TICK_MS || 500);
   const BROADCAST_MS = Number(process.env.BROADCAST_MS || 500);
 
-  const { app, worlds, getActive, switchWorld, registry } = createApp(opts);
+  const { app, worlds, getActive, switchWorld, registry, runtime } = createApp(opts);
 
   const server = http.createServer(app);
   server.requestTimeout = 0;
@@ -212,38 +228,31 @@ export function startServer(opts = {}) {
   wsHeartbeat.unref?.();
 
   // ---------- 每世界独立 tick 循环（并行，互不冻结） ----------
-  // tick 延迟超阈值自动降频：单世界 tick 平均 > 阈值时，该世界频率减半
+  // 每个世界一条 setTimeout 链（上一 tick 结束才排下一次，固定频率不累积漂移）+ 一个调速器：
+  // 滑动窗口平均耗时超阈值 → 间隔翻倍（上限 4000ms）；连续 5 个低负载窗口 → 间隔减半回升到基准值。
+  // 降频/回升都记一条告警（/api/alerts 可查），各世界的调速互不影响。
+  const TICK_MAX_MS = Number(process.env.TICK_MAX_MS || 4000);
   const TICK_SLOW_THRESHOLD_MS = Number(process.env.TICK_SLOW_THRESHOLD_MS || 20);
-  const worldTimers = new Map();
+  // 阈值默认沿用旧值 20ms（与旧实现一致）；设 0 = 关闭调速
   for (const [worldId, { game }] of worlds) {
-    let interval = TICK_MS;
-    const timer = setInterval(() => {
-      try {
-        game.tick();
-        // 负载管理：每 100 tick 评估一次
-        const st = game.tickStats();
-        if (st.n > 0 && st.n % 100 === 0 && st.avgMs > TICK_SLOW_THRESHOLD_MS) {
-          const newInterval = Math.min(interval * 2, 4000);
-          if (newInterval !== interval) {
-            console.warn(`[tick] ⚠ 世界 ${worldId} tick 平均 ${st.avgMs}ms > ${TICK_SLOW_THRESHOLD_MS}ms，自动降频 ${interval}ms → ${newInterval}ms`);
-            interval = newInterval;
-            clearInterval(timer);
-            worldTimers.set(worldId, setInterval(() => { try { game.tick(); } catch (e) { console.error('[tick]', e); } }, interval));
-          }
-        }
-      } catch (e) { console.error('[tick]', e); }
-    }, interval);
-    worldTimers.set(worldId, timer);
-    timer.unref?.();
+    const loop = new WorldLoop({
+      worldId, game, baseTickMs: TICK_MS, maxTickMs: TICK_MAX_MS,
+      thresholdMs: TICK_SLOW_THRESHOLD_MS > 0 ? TICK_SLOW_THRESHOLD_MS : Number.MAX_SAFE_INTEGER,
+      onAlert: runtime.recordAlert,
+    });
+    runtime.loops.set(worldId, loop);
+    loop.start();
   }
 
   // ---------- 优雅退出 ----------
   process.on('SIGINT', () => {
     console.log('\n[boot] 正在保存并退出……');
+    for (const [, loop] of runtime.loops) loop.stop();
     for (const [, { store, game }] of worlds) store.save(game.state);
     process.exit(0);
   });
   process.on('SIGTERM', () => {
+    for (const [, loop] of runtime.loops) loop.stop();
     for (const [, { store, game }] of worlds) store.save(game.state);
     process.exit(0);
   });

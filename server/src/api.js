@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { ApiError } from './accounts.js';
 import { destinyRating } from './destiny.js';
 
-export function buildApi({ getActive, availableWorlds, switchWorld, registry }) {
+export function buildApi({ getActive, availableWorlds, switchWorld, registry, runtime = null }) {
   const r = Router();
 
   const wrap = (fn) => (req, res) => {
@@ -137,6 +137,40 @@ export function buildApi({ getActive, availableWorlds, switchWorld, registry }) 
   }));
 
   r.get('/worlds', wrap(() => ({ ok: true, worlds: availableWorlds || [] })));
+
+  // ---------- 引擎运行时（观测用，只读，公开；逻辑来自第 48 期众测 vein/mesh 产物） ----------
+  const loops = runtime?.loops || new Map();
+  const alerts = runtime?.alerts || [];
+  const worldName = (id) => (availableWorlds || []).find(w => w.id === id)?.name || id;
+  /** 各世界运行时（tick 间隔 / 降频级别 / 延迟分位 / 最近告警） */
+  r.get('/runtime', wrap(() => ({ ok: true, worlds: [...loops.values()].map(l => l.stats()) })));
+  /** 各世界统计 + 运行时快照 */
+  r.get('/worlds/stats', wrap(() => ({
+    ok: true,
+    focusWorldId: getActive()?.def?.id ?? null,
+    worlds: [...loops.keys()].map(id => ({ id, name: worldName(id), runtime: loops.get(id).stats() })),
+  })));
+  /** 最近的引擎告警（新的在前）+ 启动时被跳过的世界 */
+  r.get('/alerts', wrap((req) => {
+    const limit = Math.min(100, parseInt(req.query.limit, 10) || 20);
+    return { ok: true, alerts: alerts.slice(-limit).reverse(), skippedWorlds: runtime?.failedWorlds || [] };
+  }));
+  /** 负载指标：进程内存/CPU + 各世界 tick 概况 */
+  r.get('/metrics', wrap(() => {
+    const mem = process.memoryUsage();
+    return {
+      ok: true,
+      uptime: process.uptime(),
+      memory: { rss: mem.rss, heapUsed: mem.heapUsed, heapTotal: mem.heapTotal, external: mem.external },
+      cpu: process.cpuUsage(),
+      worldLoadErrors: (runtime?.failedWorlds || []).length,
+      worlds: [...loops.values()].map(l => {
+        const s = l.stats();
+        return { worldId: s.worldId, running: s.running, ticks: s.ticks, tickMs: s.tickMs, downfreqLevel: s.downfreqLevel,
+          lastLatencyMs: s.lastLatencyMs, windowAvgMs: s.latency?.windowAvgMs ?? null, p95Ms: s.latency?.p95Ms ?? null };
+      }),
+    };
+  }));
 
   // 观测台：全部账号公开视图（不含 token）
   r.get('/accounts', wrap(() => ({ ok: true, accounts: registry.accounts.publicAccounts() })));
